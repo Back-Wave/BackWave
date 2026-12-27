@@ -11,5 +11,4 @@
 ALTER TABLE backwave_workflows ADD COLUMN cancelled_at INTEGER NULL;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
--- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
 UPDATE backwave_schema_version SET version = 6 WHERE version < 6;

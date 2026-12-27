@@ -13,8 +13,6 @@ public sealed class SqliteMigrationVersionTests
 {
     public static TheoryData<int> Scripts => [.. Enumerable.Range(1, SqliteMigrator.ExpectedSchemaVersion)];
 
-    // A process that read the version, then ran the next script after a newer process had already stamped
-    // past it.
     [Theory]
     [MemberData(nameof(Scripts))]
     public async Task AScriptThatRunsAfterANewerNodeStampedPastIt_LeavesTheVersion(int script)
@@ -76,7 +74,6 @@ public sealed class SqliteMigrationVersionTests
         }
     }
 
-    // A trigger that fails any write of a lower version, so a stamp that goes down at any point of a run fails it.
     private static Task RefuseALowerStampAsync(SqliteConnection connection) => ExecuteAsync(connection,
         """
         CREATE TRIGGER refuse_lower_stamp BEFORE UPDATE ON backwave_schema_version

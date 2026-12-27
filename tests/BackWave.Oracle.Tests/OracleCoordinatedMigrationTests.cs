@@ -242,8 +242,6 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }
 
-    // A node of an older release migrates a database a newer release already stamped. A trigger fails any
-    // write of a lower version, so a stamp that goes down at any point of the run fails it.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

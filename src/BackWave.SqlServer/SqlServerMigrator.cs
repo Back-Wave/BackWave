@@ -204,8 +204,7 @@ public static class SqlServerMigrator
         18456 or -2 or 53 or 121 or 233 or 10053 or 10054 or 40197 or 40501 or 40613 or 4060;
 
     // Each script is a single batch (the SqlServer schema has no GO separators), so
-    // one ExecuteNonQuery per script is correct. A script at or below the deployed version is skipped, so a
-    // database a newer release stamped is never stamped back down.
+    // one ExecuteNonQuery per script is correct.
     private static async Task ApplyScriptsAsync(
         SqlConnection connection, SqlTransaction? transaction, SchemaRewriter rewriter, int deployed,
         CancellationToken cancellationToken)

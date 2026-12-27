@@ -34,7 +34,6 @@ public sealed class PostgresMigrationRerunTests
         return data;
     }
 
-    // A node that read the version, then ran the next script after a newer node had already stamped past it.
     [Theory]
     [MemberData(nameof(Scripts))]
     public async Task AScriptThatRunsAfterANewerNodeStampedPastIt_LeavesTheVersion(int script)
@@ -69,8 +68,6 @@ public sealed class PostgresMigrationRerunTests
         Assert.Equal(PostgresMigrator.ExpectedSchemaVersion + 1, version);
     }
 
-    // The recovery after an older node set the version back: the scripts above that stamp run again while a
-    // node holds a write open on every table. Nothing the run does waits for that node.
     [Theory]
     [MemberData(nameof(SetBackVersions))]
     public async Task AMigrationAfterAnOlderNodeSetTheVersionBack_FinishesWhileANodeHoldsAWriteOnEveryTable(int setBackTo, bool coordinate)
@@ -104,8 +101,6 @@ public sealed class PostgresMigrationRerunTests
         Assert.Equal(PostgresMigrator.ExpectedSchemaVersion + 1, await VersionAsync(dataSource));
     }
 
-    // Live nodes claim and finish jobs while the version is set back and the migration runs again. Every node
-    // operation and the migration succeed: a deadlock would fail one of them.
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
@@ -184,7 +179,6 @@ public sealed class PostgresMigrationRerunTests
         }
     }
 
-    // A trigger that fails any write of a lower version, so a stamp that goes down at any point of a run fails it.
     private static async Task RefuseALowerStampAsync(NpgsqlDataSource dataSource)
     {
         await using var connection = await dataSource.OpenConnectionAsync();

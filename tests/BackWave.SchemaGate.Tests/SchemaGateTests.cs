@@ -67,9 +67,6 @@ public sealed partial class SchemaGateTests
         Assert.Equal(ExpectedVersion(adapter), scripts.Count);
     }
 
-    // The migrator skips each script at or below the stamped version, but a node of an older release, or a run by
-    // hand, can still run a script on a schema stamped past it. Every stamp then has to leave a later version in
-    // place: SET version = N WHERE version < N.
     [Theory]
     [MemberData(nameof(Adapters))]
     public void EveryStamp_OnlyRaisesTheVersion(string adapter, Assembly adapterAssembly)

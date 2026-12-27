@@ -12,5 +12,4 @@ IF COL_LENGTH('backwave.operator_audit', 'detail') IS NULL
     ALTER TABLE backwave.operator_audit ADD detail nvarchar(450) NULL;
 
 -- v1 seeds the row with an INSERT guarded by WHERE NOT EXISTS, so every later version stamps by UPDATE.
--- The WHERE leaves a later version in place when this script runs on a schema stamped past it.
 UPDATE backwave.schema_version SET version = 4 WHERE version < 4;

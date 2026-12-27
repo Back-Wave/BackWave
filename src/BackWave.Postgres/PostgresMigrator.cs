@@ -143,11 +143,6 @@ public static class PostgresMigrator
         }
     }
 
-    // Skips the scripts at or below the deployed version, so a database a newer release stamped is never
-    // stamped back down. CREATE INDEX IF NOT EXISTS takes a ShareLock and ALTER TABLE ... IF NOT EXISTS an
-    // AccessExclusiveLock before they test IF NOT EXISTS, and on a table that live nodes read and then write
-    // that pair deadlocks with them. So each script checks the catalog first, and a script that runs again
-    // after an older node stamped the version back takes neither lock.
     private static async Task ApplyScriptsAsync(
         NpgsqlConnection connection, NpgsqlTransaction? transaction, SchemaRewriter rewriter, int deployed,
         CancellationToken cancellationToken)

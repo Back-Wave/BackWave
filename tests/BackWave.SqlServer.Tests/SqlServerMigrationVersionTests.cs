@@ -26,7 +26,6 @@ public sealed class SqlServerMigrationVersionTests
         return data;
     }
 
-    // A node that read the version, then ran the next script after a newer node had already stamped past it.
     [Theory]
     [MemberData(nameof(Scripts))]
     public async Task AScriptThatRunsAfterANewerNodeStampedPastIt_LeavesTheVersion(int script)
@@ -76,7 +75,6 @@ public sealed class SqlServerMigrationVersionTests
 
     private static async Task CurrentSchemaAsync()
     {
-        // Turns on read-committed snapshot isolation in the shared database first, as every store test does.
         await SqlServerTestDatabase.CreateFreshStoreAsync();
         await SqlServerTestDatabase.DropSchemaAsync(Schema);
         await SqlServerMigrator.MigrateAsync(SqlServerTestDatabase.ConnectionString, Schema);
@@ -91,7 +89,6 @@ public sealed class SqlServerMigrationVersionTests
         await ExecuteAsync(new SchemaRewriter(Schema).Rewrite(await reader.ReadToEndAsync()));
     }
 
-    // A trigger that fails any write of a lower version, so a stamp that goes down at any point of a run fails it.
     private static Task RefuseALowerStampAsync() => ExecuteAsync(
         $"""
         CREATE TRIGGER {Schema}.refuse_lower_stamp ON {Schema}.schema_version AFTER UPDATE AS
