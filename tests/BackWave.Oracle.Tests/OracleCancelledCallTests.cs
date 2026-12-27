@@ -84,15 +84,24 @@ public sealed class OracleCancelledCallTests
         });
         await using var locker = new OracleConnection(OracleTestDatabase.ConnectionString);
         await locker.OpenAsync();
-        await using var lockHeld = locker.BeginTransaction();
-        await RunAsync(locker, "LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE");
-        using var cancel = new CancellationTokenSource();
+        await RunAsync(locker, "UPDATE backwave.schema_version SET version = 9");
+        try
+        {
+            await using var lockHeld = locker.BeginTransaction();
+            await RunAsync(locker, "LOCK TABLE backwave.schema_version IN EXCLUSIVE MODE");
+            using var cancel = new CancellationTokenSource();
 
-        var call = Call(store, "purge terminal", cancel.Token);
-        await CancelInsideRecursiveSqlAsync(locker, lockHeld, cancel);
+            var call = Call(store, "purge terminal", cancel.Token);
+            await CancelInsideRecursiveSqlAsync(locker, lockHeld, cancel);
 
-        var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout);
-        Assert.Contains("ORA-01013:", Assert.IsType<OracleException>(exception.InnerException).Message);
+            var exception = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => call).WaitAsync(Timeout);
+            Assert.Contains("ORA-01013:", Assert.IsType<OracleException>(exception.InnerException).Message);
+        }
+        finally
+        {
+            // The other tests share this schema.
+            await OracleMigrator.MigrateAsync(OracleTestDatabase.ConnectionString);
+        }
     }
 
     private static Task Call(OracleJobStore store, string operation, CancellationToken cancellationToken) => operation switch

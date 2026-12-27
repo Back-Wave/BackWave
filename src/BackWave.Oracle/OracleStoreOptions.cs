@@ -45,8 +45,8 @@ public sealed record OracleStoreOptions
     /// When <see langword="true"/> (the default), a cold-booting fleet survives the transient connection
     /// faults of a first-boot handshake storm: the migration retries with a bounded backoff instead of
     /// crashing startup. Setting this to <see langword="false"/> runs the scripts once with no transient
-    /// retry. Either way, one node at a time runs the scripts while the others wait for a database lock,
-    /// and the migration never lowers the deployed version. Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
+    /// retry. Either way, one node at a time runs the scripts while the others wait for a database lock
+    /// (nodes on a release before 1.11.1 do not take it), and the migration never lowers the deployed version. Applies only when <see cref="AutoMigrate"/> is on; has no effect otherwise.
     /// </summary>
     public bool CoordinateMigration { get; init; } = true;
 

@@ -26,7 +26,7 @@
 
 DECLARE
     -- Runs one DDL statement and ignores the "object already exists" family, so re-running the
-    -- script - or two fleet nodes running it at once - converges instead of failing.
+    -- script converges instead of failing.
     PROCEDURE ddl(statement IN VARCHAR2) IS
     BEGIN
         EXECUTE IMMEDIATE statement;

@@ -1,3 +1,4 @@
+using System.Transactions;
 using Oracle.ManagedDataAccess.Client;
 
 namespace BackWave.Oracle.Tests;
@@ -225,6 +226,7 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
         await using var operatorSession = new OracleConnection(MigrationConnectionString);
         await operatorSession.OpenAsync();
+        await ExecuteAsync(operatorSession, null, $"UPDATE {Schema}.schema_version SET version = 9");
         await using var openWrite = operatorSession.BeginTransaction();
         await ExecuteAsync(operatorSession, openWrite, $"UPDATE {Schema}.schema_version SET version = version");
 
@@ -264,6 +266,52 @@ public sealed class OracleCoordinatedMigrationTests : IAsyncLifetime
         await WaitUntilAMigratorWaitsOnALockAsync("enq: TM%");
         await openWrite.RollbackAsync();
         await Task.WhenAll(migrations);
+
+        Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
+    }
+
+    // ODP.NET does not cut a lock wait short on a cancel, so a host stop must not depend on the lock's holder.
+    [Fact]
+    public async Task AMigratorThatWaitsItsTurn_StopsOnACancel_WhileTheLockStaysHeld()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var holder = new OracleConnection(MigrationConnectionString);
+        await holder.OpenAsync();
+        await ExecuteAsync(holder, null, $"UPDATE {Schema}.schema_version SET version = 9");
+        await using var held = holder.BeginTransaction();
+        await ExecuteAsync(holder, held, $"LOCK TABLE {Schema}.migration_lock IN EXCLUSIVE MODE");
+        using var cancel = new CancellationTokenSource();
+
+        var migration = Task.Run(() => OracleMigrator.MigrateAsync(MigrationConnectionString, Schema, cancellationToken: cancel.Token));
+        await WaitUntilAMigratorWaitsOnALockAsync("enq: TM%");
+        await cancel.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => migration.WaitAsync(TimeSpan.FromSeconds(15)));
+    }
+
+    [Fact]
+    public async Task ANodeOnACurrentSchema_DoesNotWaitForTheMigrationLock()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        await using var holder = new OracleConnection(MigrationConnectionString);
+        await holder.OpenAsync();
+        await using var held = holder.BeginTransaction();
+        await ExecuteAsync(holder, held, $"LOCK TABLE {Schema}.migration_lock IN EXCLUSIVE MODE");
+
+        await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema).WaitAsync(TimeSpan.FromSeconds(15));
+    }
+
+    [Fact]
+    public async Task MigratingInsideATransactionScope_CreatesTheSchema()
+    {
+        await OracleTestDatabase.ResetUserAsync(Schema);
+
+        using (new TransactionScope(TransactionScopeAsyncFlowOption.Enabled))
+        {
+            await OracleMigrator.MigrateAsync(MigrationConnectionString, Schema);
+        }
 
         Assert.Equal(OracleMigrator.ExpectedSchemaVersion, await DeployedVersionAsync());
     }

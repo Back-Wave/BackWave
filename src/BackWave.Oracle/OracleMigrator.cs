@@ -10,10 +10,11 @@ namespace BackWave.Oracle;
 /// Creates and upgrades the BackWave Oracle schema by running the adapter's versioned schema scripts.
 /// The scripts are idempotent, so running them more than once is safe. This is the same work the adapter
 /// does when auto-migration is enabled; call it directly from a deployment pipeline when you prefer to
-/// control schema changes yourself. When a whole fleet cold-boots with auto-migrate on, one node at a time
-/// runs the scripts: each migration first takes a lock on the <c>migration_lock</c> table, which it creates
-/// in the schema when it is missing, and the other nodes wait for that lock with no time limit. A migration
-/// uses two sessions, one that holds the lock and one that runs the scripts.
+/// control schema changes yourself. A migration returns at once when the database is already at this
+/// adapter's version or past it. Otherwise it takes a lock on the <c>migration_lock</c> table, which it
+/// creates in the schema when it is missing, so one node at a time runs the scripts. The other nodes wait
+/// with no time limit until the lock is free or their token is cancelled. Nodes on a release before 1.11.1
+/// do not take this lock. A migration uses two sessions, one that holds the lock and one that runs the scripts.
 /// </summary>
 public static class OracleMigrator
 {
@@ -57,7 +58,7 @@ public static class OracleMigrator
     /// faults of a first-boot handshake storm, the session and process limits at logon (ORA-00018,
     /// ORA-00020, ORA-02391), and the deadlocks (ORA-00060, ORA-04020) of nodes that create
     /// the same object at once, with a bounded retry. Setting it to <see langword="false"/> runs the scripts
-    /// once with no retry. Either way, one migration at a time runs the scripts in a schema.
+    /// once with no retry. The lock that lets one migration at a time run the scripts applies either way.
     /// </param>
     /// <param name="cancellationToken">Token to cancel the migration.</param>
     /// <returns>A task that completes once every script has run.</returns>
@@ -132,7 +133,7 @@ public static class OracleMigrator
             PRAGMA EXCEPTION_INIT(name_in_use, -955);
         BEGIN
             BEGIN
-                EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE';
+                EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE WAIT 1';
             EXCEPTION
                 WHEN missing THEN
                     BEGIN
@@ -140,10 +141,49 @@ public static class OracleMigrator
                     EXCEPTION
                         WHEN name_in_use THEN NULL;
                     END;
-                    EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE';
+                    EXECUTE IMMEDIATE 'LOCK TABLE backwave.migration_lock IN EXCLUSIVE MODE WAIT 1';
             END;
         END;
         """;
+
+    // Waits for the lock in steps of one second, because ODP.NET does not cut a lock wait short on a cancel.
+    private static async Task TakeTurnAsync(
+        OracleConnection connection, SchemaRewriter rewriter, CancellationToken cancellationToken)
+    {
+        await using var take = connection.CreateCommand();
+        take.CommandText = rewriter.Rewrite(TakeTurn);
+        while (true)
+        {
+            try
+            {
+                // uncounted round trip: part of the one-time migration, like the scripts below.
+                await OracleRoundTrips.Cancellable(take.ExecuteNonQueryAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            catch (OracleException exception) when (exception.Number == 54) // the lock is still held
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+        }
+    }
+
+    // True when the database is stamped at this adapter's version or past it, so no script has work to do.
+    private static async Task<bool> IsCurrentAsync(
+        OracleConnection connection, SchemaRewriter rewriter, CancellationToken cancellationToken)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = rewriter.Rewrite("SELECT MAX(version) FROM backwave.schema_version");
+        try
+        {
+            // uncounted round trip: part of the one-time migration, like the scripts below.
+            var version = await OracleRoundTrips.Cancellable(command.ExecuteScalarAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            return version is not (null or DBNull) && Convert.ToInt32(version) >= ExpectedSchemaVersion;
+        }
+        catch (OracleException exception) when (exception.Number == 942) // no schema yet
+        {
+            return false;
+        }
+    }
 
     // Runs every embedded schema script in version order. Each script is a single anonymous PL/SQL block
     // (guarded object-by-object), so one ExecuteNonQuery per script is correct and Oracle's implicit DDL
@@ -152,15 +192,20 @@ public static class OracleMigrator
         string connectionString, SchemaRewriter rewriter, CancellationToken cancellationToken)
     {
         // Neither session goes back to the pool, so the lock and the DDL wait never reach a store connection.
-        var unpooled = new OracleConnectionStringBuilder(connectionString) { Pooling = false };
+        // Neither joins the caller's TransactionScope, which would refuse the lock's own transaction.
+        var unpooled = new OracleConnectionStringBuilder(connectionString) { Pooling = false, Enlist = "false" };
         await using var turn = new OracleConnection(unpooled.ConnectionString);
         await turn.OpenAsync(cancellationToken).ConfigureAwait(false);
-        await using var turnTransaction = turn.BeginTransaction();
-        await using (var take = turn.CreateCommand())
+        if (await IsCurrentAsync(turn, rewriter, cancellationToken).ConfigureAwait(false))
         {
-            take.CommandText = rewriter.Rewrite(TakeTurn);
-            // uncounted round trip: part of the one-time migration, like the scripts below.
-            await OracleRoundTrips.Cancellable(take.ExecuteNonQueryAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await using var turnTransaction = turn.BeginTransaction();
+        await TakeTurnAsync(turn, rewriter, cancellationToken).ConfigureAwait(false);
+        // Another node can have migrated during the wait.
+        if (await IsCurrentAsync(turn, rewriter, cancellationToken).ConfigureAwait(false))
+        {
+            return;
         }
 
         // A later script alters a table that live workers write to during an upgrade, or that a node of an
